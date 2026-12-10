@@ -1,6 +1,6 @@
-# @headlesskit/react-payments
+# @headlesskits/react-headless-payments
 
-[![npm version](https://badge.fury.io/js/%40headlesskit%2Freact-payments.svg)](https://www.npmjs.com/package/@headlesskit/react-payments)
+[![npm version](https://badge.fury.io/js/%40headlesskit%2Freact-payments.svg)](https://www.npmjs.com/package/@headlesskits/react-headless-payments)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 > **Production-ready, headless payment integration for React.** Stripe subscriptions made simple. Pairs perfectly with [flask-headless-payments](https://pypi.org/project/flask-headless-payments/) backend.
@@ -19,11 +19,11 @@
 ## 📦 Installation
 
 ```bash
-npm install @headlesskit/react-payments
+npm install @headlesskits/react-headless-payments
 # or
-yarn add @headlesskit/react-payments
+yarn add @headlesskits/react-headless-payments
 # or
-pnpm add @headlesskit/react-payments
+pnpm add @headlesskits/react-headless-payments
 ```
 
 ## 🚀 Quick Start
@@ -32,8 +32,8 @@ pnpm add @headlesskit/react-payments
 
 ```tsx
 // app/layout.tsx (Next.js)
-import { AuthProvider } from '@headlesskit/react-auth';
-import { PaymentProvider } from '@headlesskit/react-payments';
+import { AuthProvider } from '@headlesskits/react-headless-auth';
+import { PaymentProvider } from '@headlesskits/react-headless-payments';
 
 export default function RootLayout({ children }) {
   return (
@@ -59,7 +59,7 @@ export default function RootLayout({ children }) {
 ### 2. Display pricing plans
 
 ```tsx
-import { usePlans } from '@headlesskit/react-payments';
+import { usePlans } from '@headlesskits/react-headless-payments';
 
 export function PricingTable() {
   const { plans, loading, formatCurrency } = usePlans();
@@ -86,7 +86,7 @@ export function PricingTable() {
 ### 3. Implement checkout
 
 ```tsx
-import { useCheckout } from '@headlesskit/react-payments';
+import { useCheckout } from '@headlesskits/react-headless-payments';
 
 export function CheckoutButton({ plan }: { plan: string }) {
   const { createCheckout, loading } = useCheckout({
@@ -108,7 +108,7 @@ export function CheckoutButton({ plan }: { plan: string }) {
 ### 4. Show subscription status
 
 ```tsx
-import { useSubscription } from '@headlesskit/react-payments';
+import { useSubscription } from '@headlesskits/react-headless-payments';
 
 export function SubscriptionStatus() {
   const { subscription, hasSubscription, isOnTrial } = useSubscription();
@@ -130,7 +130,7 @@ export function SubscriptionStatus() {
 ### 5. Add billing portal link
 
 ```tsx
-import { useBilling } from '@headlesskit/react-payments';
+import { useBilling } from '@headlesskits/react-headless-payments';
 
 export function ManageSubscriptionButton() {
   const { openBillingPortal, loading } = useBilling();
@@ -256,7 +256,7 @@ const { openBillingPortal, loading } = useBilling();
 ### Pricing Table with Features
 
 ```tsx
-import { usePlans, useCheckout } from '@headlesskit/react-payments';
+import { usePlans, useCheckout } from '@headlesskits/react-headless-payments';
 
 export function PricingTable() {
   const { plans, formatCurrency } = usePlans();
@@ -300,7 +300,7 @@ export function PricingTable() {
 ### Subscription Management Page
 
 ```tsx
-import { useSubscription, useBilling } from '@headlesskit/react-payments';
+import { useSubscription, useBilling } from '@headlesskits/react-headless-payments';
 
 export function SubscriptionManagementPage() {
   const { subscription, hasSubscription, cancel } = useSubscription();
@@ -348,7 +348,7 @@ export function SubscriptionManagementPage() {
 ### Plan Upgrade Flow
 
 ```tsx
-import { useSubscription, usePayments } from '@headlesskit/react-payments';
+import { useSubscription, usePayments } from '@headlesskits/react-headless-payments';
 
 export function UpgradePlanModal() {
   const { subscription } = useSubscription();
@@ -386,15 +386,17 @@ export function UpgradePlanModal() {
 ### Gated Feature Component
 
 ```tsx
-import { useSubscription } from '@headlesskit/react-payments';
+import { useSubscription } from '@headlesskits/react-headless-payments';
 import Link from 'next/link';
 
 export function PremiumFeature({ children }: { children: React.ReactNode }) {
-  const { hasSubscription, subscription } = useSubscription();
-  
-  const isPro = subscription?.plan === 'pro' || subscription?.plan === 'enterprise';
+  // Gate on access, not on recurrence: hasActiveAccess is true for
+  // subscribers, trials and one-time passes alike.
+  const { hasActiveAccess, currentPlan } = useSubscription();
 
-  if (!hasSubscription || !isPro) {
+  const isPro = currentPlan === 'pro' || currentPlan === 'enterprise';
+
+  if (!hasActiveAccess || !isPro) {
     return (
       <div className="blur-sm relative">
         {children}
@@ -496,18 +498,69 @@ interface Plan {
 
 ```typescript
 interface Subscription {
-  id: string;
-  plan: string;
+  plan: string;                 // normalized from plan_name
   plan_name?: string;
-  status: 'active' | 'trialing' | 'past_due' | 'canceled' | 'unpaid';
-  stripe_subscription_id: string;
-  current_period_end: string;
-  cancel_at_period_end: boolean;
-  is_subscribed: boolean;
-  is_on_trial: boolean;
-  days_until_renewal?: number;
+  status?: SubscriptionStatus;  // normalized from plan_status
+  stripe_subscription_id?: string | null;
+  current_period_end?: string | null;
+  cancel_at_period_end?: boolean;
+  is_subscribed?: boolean;              // backend 0.3.0+: recurring subscription only
+  has_recurring_subscription?: boolean; // backend 0.3.0+
+  has_active_access?: boolean;          // backend 0.3.0+
+  access_type?: 'subscription' | 'trial' | 'non_recurring' | 'past_due' | 'none';
+  is_on_trial?: boolean;
+  days_until_renewal?: number | null;
 }
 ```
+
+### Logout and user switches
+
+Pass the signed-in user's id as `userKey` so the provider clears the previous
+user's subscription immediately on logout or switch:
+
+```tsx
+<PaymentProvider config={config} authTokenGetter={getToken} userKey={user?.id ?? null}>
+```
+
+Without `userKey`, the provider clears on token removal and on a change of the
+JWT `sub` claim, which it can only notice when it re-renders.
+
+### Access vs subscription (1.6.0)
+
+| Value | Meaning |
+|---|---|
+| `hasActiveAccess` | The plan grants paid access now: subscription, trial, or a one-time pass. **Use this for feature gating.** |
+| `hasSubscription` / `isSubscribed` | A live recurring Stripe subscription. Use it for "Manage subscription" / "Cancel" UI. A one-time pass holder is `false`. |
+| `accessType` | `'subscription'`, `'trial'`, `'non_recurring'`, `'past_due'` or `'none'`. |
+
+These are computed correctly against both flask-headless-payments 0.3.0+ and
+older backends (which reported pass holders as `is_subscribed: true`).
+
+### Plans, prices and currencies
+
+`plans` is always an array; the backend's `{ pro: {...} }` map is converted
+with `id` taken from the key. Backend prices are in minor units (cents), so
+format them with `formatMinorUnits(plan.price, plan.currency)`, which handles
+zero-decimal currencies such as JPY. `formatCurrency` takes major units.
+
+### Checkout status after the Stripe redirect
+
+```tsx
+const { getCheckoutStatus } = usePayments();
+const status = await getCheckoutStatus(new URLSearchParams(location.search).get('session_id') ?? undefined);
+if (status.ready && status.plan !== 'free') { /* done */ }
+```
+
+### Yearly billing, cancel mode, portal return URL
+
+```tsx
+await createCheckout('pro', { billingInterval: 'year' });
+await cancelSubscription({ atPeriodEnd: false });
+await openPortal('/settings/billing');
+```
+
+Trial length is decided by the backend; the legacy `createCheckout(plan, trialDays)`
+form still compiles but the backend ignores client trial days by default.
 
 ## 🤝 Contributing
 
@@ -520,7 +573,7 @@ MIT © HeadlessKit Contributors
 ## 🔗 Related Packages
 
 - [flask-headless-payments](https://pypi.org/project/flask-headless-payments/) - Backend companion
-- [@headlesskit/react-auth](https://www.npmjs.com/package/@headlesskit/react-auth) - Authentication integration
+- [@headlesskits/react-headless-auth](https://www.npmjs.com/package/@headlesskits/react-headless-auth) - Authentication integration
 
 ## 💬 Support
 

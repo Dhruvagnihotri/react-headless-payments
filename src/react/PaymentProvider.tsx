@@ -1,12 +1,24 @@
 /**
  * PaymentProvider - Main React component for payments
- * Extracted and refined from brakit-web and pdfwhiz_frontend
  */
 
 import React, { useState, useEffect, useCallback, useMemo, useRef, ReactNode } from 'react';
-import { PaymentContext } from './PaymentContext';
-import { PaymentClient } from '../core/PaymentClient';
-import type { PaymentConfig, Plan, Subscription } from '../core/types';
+import { PaymentContext, PaymentContextValue } from './PaymentContext';
+import {
+  PaymentClient,
+  getAccessType,
+  hasActiveAccess as computeHasActiveAccess,
+  hasRecurringSubscription,
+} from '../core/PaymentClient';
+import { PaymentError } from '../core/errors';
+import type {
+  BillingInterval,
+  CancelOptions,
+  CheckoutOptions,
+  PaymentConfig,
+  Plan,
+  Subscription,
+} from '../core/types';
 
 export interface PaymentProviderProps {
   children: ReactNode;
@@ -16,11 +28,97 @@ export interface PaymentProviderProps {
   onCheckoutSuccess?: (checkoutUrl: string) => void;
   onCheckoutError?: (error: string) => void;
   onSubscriptionChange?: (subscription: Subscription | null) => void;
+  /**
+   * Identity of the signed-in user (id or email). When it changes, or becomes
+   * null, the in-memory subscription is cleared. Recommended: pass it from
+   * your auth state, because a token getter that reads storage cannot tell
+   * the provider that a logout happened until something re-renders it.
+   */
+  userKey?: string | number | null;
+}
+
+/** Hold the latest value of a prop without making callbacks depend on its identity. */
+function useLatest<T>(value: T) {
+  const ref = useRef(value);
+  ref.current = value;
+  return ref;
 }
 
 /**
- * Main PaymentProvider component
+ * Stable key for a config object. Inline `config={{...}}` objects get a new
+ * identity every render; keying on content keeps one PaymentClient (and the
+ * callbacks built on it) instead of rebuilding them on every render.
  */
+function configKey(config: Partial<PaymentConfig> | undefined): string {
+  if (!config) return '';
+  try {
+    return JSON.stringify(config, Object.keys(config).sort());
+  } catch {
+    return String(config.apiBaseUrl);
+  }
+}
+
+/**
+ * Who a token belongs to: the JWT `sub` claim when the token is a JWT,
+ * otherwise null (unknown). The raw token is NOT an identity: access
+ * tokens rotate on every refresh for the same user.
+ */
+export function tokenSubject(token: string | null | undefined): string | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const decoded = typeof atob === 'function'
+      ? atob(padded)
+      : (globalThis as any).Buffer?.from(padded, 'base64').toString('binary');
+    if (!decoded) return null;
+    const sub = JSON.parse(decoded)?.sub;
+    return sub === undefined || sub === null ? null : String(sub);
+  } catch {
+    return null;
+  }
+}
+
+function readToken(getter: (() => string | null) | undefined): string | null {
+  if (!getter) return null;
+  try {
+    return getter() || null;
+  } catch {
+    return null;
+  }
+}
+
+function hasToken(getter: (() => string | null) | undefined): boolean {
+  if (!getter) return false;
+  try {
+    return !!getter();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Keep the returned promise pending while the browser navigates to Stripe, so
+ * callers' `finally { setLoading(false) }` does not flash the button back for
+ * one frame before unload.
+ */
+function navigateAndHold(url: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    // If the user comes back with the Back button and the page is restored
+    // from the bfcache, settle so loading states do not stay stuck forever.
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        window.removeEventListener('pageshow', onPageShow);
+        resolve();
+      }
+    };
+    window.addEventListener('pageshow', onPageShow);
+    window.location.href = url;
+  });
+}
+
 export const PaymentProvider: React.FC<PaymentProviderProps> = ({
   children,
   config: userConfig,
@@ -29,173 +127,170 @@ export const PaymentProvider: React.FC<PaymentProviderProps> = ({
   onCheckoutSuccess,
   onCheckoutError,
   onSubscriptionChange,
+  userKey,
 }) => {
-  // Validate config
   if (!userConfig?.apiBaseUrl) {
-    throw new Error('@headlesskit/react-payments: apiBaseUrl is required in config');
+    throw new Error('@headlesskits/react-headless-payments: apiBaseUrl is required in config');
   }
 
-  // Initialize client
+  const key = configKey(userConfig);
+  const configRef = useLatest(userConfig);
+  const getterRef = useLatest(authTokenGetter);
+  const onSubscriptionChangeRef = useLatest(onSubscriptionChange);
+  const onCheckoutSuccessRef = useLatest(onCheckoutSuccess);
+  const onCheckoutErrorRef = useLatest(onCheckoutError);
+
+  // One client per config content. The token getter is read through a ref,
+  // so swapping it (inline arrow, user switch) never rebuilds the client.
   const client = useMemo(() => {
-    const paymentClient = new PaymentClient(userConfig as PaymentConfig);
-    
-    if (authTokenGetter) {
-      paymentClient.setAuthTokenGetter(authTokenGetter);
-    }
-    
+    const paymentClient = new PaymentClient(configRef.current as PaymentConfig);
+    paymentClient.setAuthTokenGetter(() => {
+      const getter = getterRef.current;
+      return getter ? getter() : null;
+    });
     return paymentClient;
-  }, [userConfig, authTokenGetter]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
 
-  // State
   const [plans, setPlans] = useState<Plan[]>([]);
-  const [plansLoading, setPlansLoading] = useState(true);
+  const [plansLoading, setPlansLoading] = useState<boolean>(autoFetchOnMount);
   const [subscription, setSubscription] = useState<Subscription | null>(null);
-  const [subscriptionLoading, setSubscriptionLoading] = useState(true);
+  const [subscriptionLoading, setSubscriptionLoading] = useState<boolean>(autoFetchOnMount);
 
-  // Generation counter for refresh requests. clearSubscription bumps it,
-  // and any in-flight refreshSubscription that resolves with a stale
-  // generation discards its result. Without this, a logout that fires
-  // mid-refresh would have its cleared state immediately overwritten by
-  // the resolving promise.
-  const refreshGenerationRef = useRef(0);
+  // Bumped by clearSubscription and by every refresh. A refresh that
+  // resolves with a stale generation (logout, user switch, or a newer
+  // refresh started meanwhile) discards its result instead of
+  // resurrecting a previous user's subscription.
+  const generationRef = useRef(0);
+  const plansGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generationRef.current += 1;
+      plansGenerationRef.current += 1;
+    };
+  }, []);
 
-  /**
-   * Fetch plans
-   */
   const refreshPlans = useCallback(async () => {
+    const myGeneration = ++plansGenerationRef.current;
+    setPlansLoading(true);
     try {
-      setPlansLoading(true);
-      const fetchedPlans = await client.getPlans();
-      setPlans(fetchedPlans);
+      const fetched = await client.getPlans();
+      if (myGeneration !== plansGenerationRef.current) return;
+      setPlans(fetched);
     } catch (error) {
+      if (myGeneration !== plansGenerationRef.current) return;
       console.error('[PaymentProvider] Failed to fetch plans:', error);
       setPlans([]);
     } finally {
-      setPlansLoading(false);
+      if (myGeneration === plansGenerationRef.current && mountedRef.current) setPlansLoading(false);
     }
   }, [client]);
 
-  /**
-   * Fetch subscription
-   */
+  // Side effects stay out of the state updater: React StrictMode invokes
+  // updaters twice in development, which would fire the callback twice.
+  const subscriptionRef = useRef<Subscription | null>(null);
+  const commitSubscription = useCallback((next: Subscription | null) => {
+    const changed = subscriptionRef.current !== next;
+    subscriptionRef.current = next;
+    setSubscription(next);
+    if (changed) onSubscriptionChangeRef.current?.(next);
+  }, [onSubscriptionChangeRef]);
+
   const refreshSubscription = useCallback(async () => {
-    // Check if user has auth token before fetching subscription
-    if (authTokenGetter) {
-      const token = authTokenGetter();
-      if (!token) {
-        // User not authenticated, skip subscription fetch
-        setSubscriptionLoading(false);
-        setSubscription(null);
-        return;
-      }
+    const myGeneration = ++generationRef.current;
+
+    if (getterRef.current && !hasToken(getterRef.current)) {
+      setSubscriptionLoading(false);
+      commitSubscription(null);
+      return;
     }
 
-    // Snapshot the generation at the start of this call. clearSubscription
-    // bumps the generation; if it resolves "behind" a clear, we discard
-    // the result so the cleared state isn't resurrected.
-    const myGeneration = refreshGenerationRef.current;
-
+    setSubscriptionLoading(true);
     try {
-      setSubscriptionLoading(true);
       const sub = await client.getSubscription();
-      if (myGeneration !== refreshGenerationRef.current) return;
-      setSubscription(sub);
-      onSubscriptionChange?.(sub);
+      if (myGeneration !== generationRef.current) return;
+      commitSubscription(sub);
     } catch (error) {
-      if (myGeneration !== refreshGenerationRef.current) return;
-      // Handle 401 gracefully - user not authenticated or token expired
-      if (error instanceof Error && error.message.includes('401')) {
-        console.log('[PaymentProvider] User not authenticated, skipping subscription fetch');
-        setSubscription(null);
+      if (myGeneration !== generationRef.current) return;
+      const status = error instanceof PaymentError ? error.statusCode : undefined;
+      if (status === 401 || status === 422) {
+        // Not signed in, or token expired: not an error worth logging.
+        commitSubscription(null);
       } else {
         console.error('[PaymentProvider] Failed to fetch subscription:', error);
-        setSubscription(null);
+        commitSubscription(null);
       }
     } finally {
-      if (myGeneration === refreshGenerationRef.current) {
-        setSubscriptionLoading(false);
-      }
+      if (myGeneration === generationRef.current && mountedRef.current) setSubscriptionLoading(false);
     }
-  }, [client, onSubscriptionChange, authTokenGetter]);
+  }, [client, commitSubscription, getterRef]);
 
-  /**
-   * Initial data fetch (if autoFetchOnMount is true)
-   */
   useEffect(() => {
-    if (autoFetchOnMount) {
-      // Always fetch plans (public data)
-      refreshPlans();
-      
-      // Only fetch subscription if auth token exists
-      if (authTokenGetter) {
-        const token = authTokenGetter();
-        if (token) {
-          refreshSubscription();
-        } else {
-          // No token, mark as not loading
-          setSubscriptionLoading(false);
-        }
-      } else {
-        // No auth token getter, mark as not loading
-        setSubscriptionLoading(false);
-      }
-    } else {
-      // Auto-fetch disabled, mark as not loading
+    if (!autoFetchOnMount) {
       setPlansLoading(false);
       setSubscriptionLoading(false);
+      return;
     }
-  }, [autoFetchOnMount, refreshPlans, refreshSubscription, authTokenGetter]);
+    refreshPlans();
+    if (!getterRef.current || hasToken(getterRef.current)) {
+      refreshSubscription();
+    } else {
+      setSubscriptionLoading(false);
+    }
+    // Re-run when the client changes (config content), not on every getter identity change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoFetchOnMount, client]);
 
   /**
-   * Create checkout session
+   * Create a Stripe Checkout session and redirect to it.
+   *
+   * Accepts `createCheckout(plan, options)` or the legacy
+   * `createCheckout(plan, trialDays)`. The trial length is decided by the
+   * backend (0.3.0+ ignores client trial days by default).
    */
   const createCheckout = useCallback(
-    async (plan: string, trialDays?: number) => {
+    async (plan: string, optionsOrTrialDays?: CheckoutOptions | number) => {
+      const options: CheckoutOptions =
+        typeof optionsOrTrialDays === 'number' ? { trialDays: optionsOrTrialDays } : optionsOrTrialDays ?? {};
+      const cfg = configRef.current;
       try {
         const response = await client.createCheckoutSession({
           plan,
-          trial_days: trialDays,
-          success_url: userConfig?.successUrl,
-          cancel_url: userConfig?.cancelUrl,
+          billing_interval: options.billingInterval,
+          trial_days: options.trialDays,
+          success_url: options.successUrl ?? cfg?.successUrl,
+          cancel_url: options.cancelUrl ?? cfg?.cancelUrl,
+          promo_code: options.promoCode,
+          metadata: options.metadata,
         });
-
-        if (response.url) {
-          onCheckoutSuccess?.(response.url);
-
-          // Redirect to Stripe Checkout. Setting `window.location.href`
-          // schedules the navigation but does not block JS — if we let
-          // this promise resolve, callers' `finally { setLoading(false) }`
-          // re-renders the button to its original state for the 1 frame
-          // before the browser unloads the page, causing a visible flash.
-          // Returning an unresolvable promise pins loading state through
-          // the navigation.
-          if (typeof window !== 'undefined') {
-            window.location.href = response.url;
-            await new Promise<never>(() => {});
-          }
+        if (!response?.url) {
+          throw new PaymentError('CHECKOUT_ERROR', 'Checkout session has no URL');
+        }
+        onCheckoutSuccessRef.current?.(response.url);
+        options.onRedirect?.(response.url);
+        if (typeof window !== 'undefined') {
+          await navigateAndHold(response.url);
         }
       } catch (error: any) {
         console.error('[PaymentProvider] Checkout failed:', error);
-        onCheckoutError?.(error.message);
+        onCheckoutErrorRef.current?.(error?.message ?? 'Checkout failed');
         throw error;
       }
     },
-    [client, onCheckoutSuccess, onCheckoutError, userConfig]
+    [client, configRef, onCheckoutErrorRef, onCheckoutSuccessRef]
   );
 
-  /**
-   * Open customer portal
-   */
-  const openPortal = useCallback(async () => {
+  const openPortal = useCallback(async (returnUrl?: string) => {
     try {
-      const response = await client.createPortalSession();
-      
-      if (response.url && typeof window !== 'undefined') {
-        window.location.href = response.url;
-        // Same anti-flash pattern as createCheckout — keep the promise
-        // pending so callers' `finally` blocks don't reset loading state
-        // for a frame before the browser navigates.
-        await new Promise<never>(() => {});
+      const response = await client.createPortalSession(returnUrl);
+      if (!response?.url) {
+        throw new PaymentError('SUBSCRIPTION_ERROR', 'Billing portal session has no URL');
+      }
+      if (typeof window !== 'undefined') {
+        await navigateAndHold(response.url);
       }
     } catch (error) {
       console.error('[PaymentProvider] Failed to open portal:', error);
@@ -203,157 +298,111 @@ export const PaymentProvider: React.FC<PaymentProviderProps> = ({
     }
   }, [client]);
 
-  /**
-   * Cancel subscription
-   */
-  const cancelSubscription = useCallback(async () => {
+  const cancelSubscription = useCallback(async (options?: CancelOptions) => {
     try {
-      await client.cancelSubscription();
+      await client.cancelSubscription(options);
+    } finally {
+      // Refresh even when the call failed: the server may have applied it
+      // before a network error reached us, and stale UI is worse than a fetch.
       await refreshSubscription();
-    } catch (error) {
-      console.error('[PaymentProvider] Failed to cancel subscription:', error);
-      throw error;
     }
   }, [client, refreshSubscription]);
 
-  /**
-   * Upgrade subscription
-   */
-  const upgradeSubscription = useCallback(
-    async (newPlan: string) => {
-      try {
-        await client.upgradeSubscription(newPlan);
-        await refreshSubscription();
-      } catch (error) {
-        console.error('[PaymentProvider] Failed to upgrade subscription:', error);
-        throw error;
-      }
-    },
-    [client, refreshSubscription]
-  );
+  const upgradeSubscription = useCallback(async (newPlan: string, billingInterval?: BillingInterval) => {
+    try {
+      await client.upgradeSubscription(newPlan, billingInterval);
+    } finally {
+      await refreshSubscription();
+    }
+  }, [client, refreshSubscription]);
+
+  const getCheckoutStatus = useCallback((sessionId?: string) => client.getCheckoutStatus(sessionId), [client]);
 
   /**
-   * Clear in-memory subscription state.
-   *
-   * Two callers expected:
-   *   1. The auth-token watcher below, which fires when the host app
-   *      logs the user out (token getter starts returning null).
-   *   2. The host app directly via the context, for cases where the
-   *      app wants to wipe state without changing the token (e.g. user
-   *      switching).
-   *
-   * We deliberately do NOT clear `plans` — plans are public data and
-   * caching them across sessions is fine and cuts a network round-trip
-   * on the next login.
+   * Clear in-memory subscription state (logout, user switch). Plans are
+   * public and kept.
    */
   const clearSubscription = useCallback(() => {
-    // Bump the generation FIRST so any in-flight refreshSubscription
-    // that resolves after this call discards its result instead of
-    // resurrecting the just-cleared state.
-    refreshGenerationRef.current += 1;
-    setSubscription(null);
+    generationRef.current += 1;
     setSubscriptionLoading(false);
-    onSubscriptionChange?.(null);
-  }, [onSubscriptionChange]);
+    commitSubscription(null);
+  }, [commitSubscription]);
 
   /**
-   * Watch for logout: when the auth token transitions from present →
-   * absent, drop the in-memory subscription so it doesn't leak into
-   * the next session.
-   *
-   * We poll-on-render via the same authTokenGetter the rest of the
-   * provider already uses; a useRef guards us from re-firing the
-   * clear when the token simply hasn't changed across renders.
-   *
-   * If `authTokenGetter` itself swaps identity (host app re-mounts,
-   * new auth provider, user-switch), reset the baseline. Without
-   * this, a user-switch where the new getter immediately reads a
-   * fresh token would skip the clear (we'd see present→present) and
-   * the previous user's subscription would leak into the new session.
+   * Logout / user-switch detection, run after every render:
+   * - `userKey` prop changed (or became null): clear.
+   * - token present -> absent: clear (logout).
+   * - token subject (JWT `sub`) changed between two known values: clear
+   *   (user switch). Token rotation for the same user keeps the subject, and
+   *   a new getter function identity (inline arrow) is NOT treated as a switch.
    */
   const lastTokenPresentRef = useRef<boolean | null>(null);
-  const lastGetterRef = useRef<typeof authTokenGetter | null>(null);
+  const lastSubjectRef = useRef<string | null>(null);
+  const lastUserKeyRef = useRef<typeof userKey | undefined>(undefined);
+  const userKeySeenRef = useRef(false);
   useEffect(() => {
+    if (userKey !== undefined) {
+      if (userKeySeenRef.current && lastUserKeyRef.current !== userKey) clearSubscription();
+      userKeySeenRef.current = true;
+      lastUserKeyRef.current = userKey;
+    }
     if (!authTokenGetter) {
       lastTokenPresentRef.current = null;
-      lastGetterRef.current = null;
+      lastSubjectRef.current = null;
       return;
     }
-    if (lastGetterRef.current !== authTokenGetter) {
-      // Getter swapped — clear stale subscription state proactively
-      // and re-baseline. The new getter's first read becomes the new
-      // truth; we don't try to compare across getter identities.
-      if (lastGetterRef.current !== null) {
-        clearSubscription();
-      }
-      lastGetterRef.current = authTokenGetter;
-      lastTokenPresentRef.current = !!authTokenGetter();
-      return;
-    }
-    const present = !!authTokenGetter();
+    const token = readToken(authTokenGetter);
+    const present = !!token;
+    const subject = tokenSubject(token);
     const wasPresent = lastTokenPresentRef.current;
+    const prevSubject = lastSubjectRef.current;
     lastTokenPresentRef.current = present;
+    if (subject !== null) lastSubjectRef.current = subject;
+    if (!present) lastSubjectRef.current = null;
+
     if (wasPresent === true && !present) {
+      clearSubscription();
+    } else if (prevSubject !== null && subject !== null && prevSubject !== subject) {
       clearSubscription();
     }
   });
 
-  /**
-   * Format currency
-   */
-  const formatCurrency = useCallback(
-    (amount: number, currency?: string) => {
-      return client.formatCurrency(amount, currency);
-    },
-    [client]
+  const formatCurrency = useCallback((amount: number, currency?: string) => client.formatCurrency(amount, currency), [client]);
+  const formatMinorUnits = useCallback((amount: number, currency?: string) => client.formatMinorUnits(amount, currency), [client]);
+
+  const currentPlanId = subscription?.plan_name ?? subscription?.plan ?? null;
+  const currentPlan = useMemo(
+    () => (currentPlanId ? plans.find((p) => p.id === currentPlanId) : undefined),
+    [plans, currentPlanId]
   );
 
-  // Computed values
-  const hasSubscription = !!(subscription && subscription.is_subscribed);
+  const hasSubscription = hasRecurringSubscription(subscription);
+  const activeAccess = computeHasActiveAccess(subscription);
+  const accessType = getAccessType(subscription);
   const isOnTrial = subscription?.is_on_trial ?? false;
 
-  /**
-   * Check if current plan has a specific feature
-   */
   const hasFeature = useCallback((feature: string): boolean => {
-    if (!subscription || !subscription.plan) return false;
-    
-    const currentPlan = plans.find(p => p.id === subscription.plan);
-    if (!currentPlan || !currentPlan.features) return false;
-    
+    if (!activeAccess || !currentPlan?.features) return false;
     return currentPlan.features.includes(feature);
-  }, [subscription, plans]);
+  }, [activeAccess, currentPlan]);
 
-  /**
-   * Check if user is within a usage limit
-   */
   const isWithinLimit = useCallback((limitKey: string, currentUsage: number): boolean => {
-    if (!subscription || !subscription.plan) return false;
-    
-    const currentPlan = plans.find(p => p.id === subscription.plan);
-    if (!currentPlan || !currentPlan.limits) return false;
-    
+    if (!currentPlan?.limits) return false;
     const limit = currentPlan.limits[limitKey];
-    if (limit === undefined || limit === 'unlimited') return true;
-    
-    return currentUsage < (limit as number);
-  }, [subscription, plans]);
+    if (limit === undefined || limit === 'unlimited' || limit === -1) return true;
+    const numeric = typeof limit === 'number' ? limit : Number(limit);
+    if (Number.isNaN(numeric)) return false;
+    return currentUsage < numeric;
+  }, [currentPlan]);
 
-  /**
-   * Check if user can upgrade to a specific plan
-   */
   const canUpgrade = useCallback((targetPlan: string): boolean => {
-    if (!subscription) return true;
-    
-    const currentPlan = plans.find(p => p.id === subscription.plan);
-    const target = plans.find(p => p.id === targetPlan);
-    
-    if (!currentPlan || !target) return false;
-    
-    return target.price > currentPlan.price;
-  }, [subscription, plans]);
+    const target = plans.find((p) => p.id === targetPlan);
+    if (!target) return false;
+    if (!subscription || !activeAccess || !currentPlan) return (target.price ?? 0) > 0;
+    return (target.price ?? 0) > (currentPlan.price ?? 0);
+  }, [plans, subscription, activeAccess, currentPlan]);
 
-  const contextValue = {
+  const contextValue: PaymentContextValue = useMemo(() => ({
     plans,
     plansLoading,
     subscription,
@@ -365,19 +414,24 @@ export const PaymentProvider: React.FC<PaymentProviderProps> = ({
     refreshSubscription,
     refreshPlans,
     clearSubscription,
+    getCheckoutStatus,
     formatCurrency,
+    formatMinorUnits,
     hasSubscription,
+    hasActiveAccess: activeAccess,
+    accessType,
     isOnTrial,
     hasFeature,
     isWithinLimit,
     canUpgrade,
-  };
+  }), [
+    plans, plansLoading, subscription, subscriptionLoading, createCheckout, openPortal,
+    cancelSubscription, upgradeSubscription, refreshSubscription, refreshPlans, clearSubscription,
+    getCheckoutStatus, formatCurrency, formatMinorUnits, hasSubscription, activeAccess, accessType,
+    isOnTrial, hasFeature, isWithinLimit, canUpgrade,
+  ]);
 
-  return (
-    <PaymentContext.Provider value={contextValue}>
-      {children}
-    </PaymentContext.Provider>
-  );
+  return <PaymentContext.Provider value={contextValue}>{children}</PaymentContext.Provider>;
 };
 
 export default PaymentProvider;

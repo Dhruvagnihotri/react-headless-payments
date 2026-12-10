@@ -1,5 +1,5 @@
 /**
- * @headlesskit/react-payments
+ * @headlesskits/react-headless-payments
  * Production-ready, headless payment integration for React
  * 
  * @packageDocumentation
@@ -19,12 +19,28 @@ export type { PaymentContextValue } from './react/PaymentContext';
 export type { UseCheckoutOptions } from './react/hooks';
 
 // Core exports (for advanced users)
-export { PaymentClient } from './core/PaymentClient';
+export {
+  PaymentClient,
+  normalizePlans,
+  normalizeSubscription,
+  hasRecurringSubscription,
+  hasActiveAccess,
+  getAccessType,
+  currencyExponent,
+} from './core/PaymentClient';
+export { PaymentError, isRetryableError, requiresAuthRefresh } from './core/errors';
+export type { PaymentErrorCode } from './core/errors';
 
 // Types
 export type {
   Plan,
   Subscription,
+  SubscriptionStatus,
+  AccessType,
+  BillingInterval,
+  CheckoutOptions,
+  CheckoutStatus,
+  CancelOptions,
   CheckoutRequest,
   CheckoutResponse,
   ApiResponse,

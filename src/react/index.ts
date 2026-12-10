@@ -26,6 +26,11 @@ export { PaymentClient } from '../core/PaymentClient';
 export type {
   Plan,
   Subscription,
+  AccessType,
+  BillingInterval,
+  CheckoutOptions,
+  CheckoutStatus,
+  CancelOptions,
   CheckoutRequest,
   CheckoutResponse,
   PaymentConfig,

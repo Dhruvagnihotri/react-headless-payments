@@ -28,6 +28,9 @@ export type PaymentErrorCode =
   | 'RATE_LIMIT'
   | 'SERVER_ERROR'
   | 'TIMEOUT'
+  | 'ABORTED'
+  | 'CONFLICT'
+  | 'SERVICE_UNAVAILABLE'
   | 'INVALID_CONFIG'
   | 'UNKNOWN';
 
@@ -37,9 +40,12 @@ export type PaymentErrorCode =
 export function getErrorCodeFromStatus(status: number): PaymentErrorCode {
   if (status === 401) return 'UNAUTHORIZED';
   if (status === 403) return 'FORBIDDEN';
+  if (status === 402) return 'PAYMENT_FAILED';
   if (status === 404) return 'NOT_FOUND';
+  if (status === 409) return 'CONFLICT';
   if (status === 422 || status === 400) return 'VALIDATION_ERROR';
   if (status === 429) return 'RATE_LIMIT';
+  if (status === 503) return 'SERVICE_UNAVAILABLE';
   if (status >= 500) return 'SERVER_ERROR';
   return 'UNKNOWN';
 }
@@ -52,6 +58,7 @@ export function isRetryableError(error: PaymentError): boolean {
     'NETWORK_ERROR',
     'TIMEOUT',
     'SERVER_ERROR',
+    'SERVICE_UNAVAILABLE',
     'RATE_LIMIT',
   ].includes(error.code);
 }
