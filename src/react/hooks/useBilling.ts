@@ -12,13 +12,12 @@ export function useBilling() {
   const openBillingPortal = useCallback(async (returnUrl?: string) => {
     setLoading(true);
     try {
-      // Stays pending while the browser navigates to Stripe.
+      // Stays pending while the browser navigates to Stripe. The provider
+      // already logs failures through its logger.
       await openPortal(returnUrl);
-      setLoading(false); // bfcache restore after Back, or no navigation
-    } catch (error) {
+    } finally {
+      // bfcache restore after Back, a cancelled navigation, or an error.
       setLoading(false);
-      console.error('Failed to open billing portal:', error);
-      throw error;
     }
   }, [openPortal]);
 

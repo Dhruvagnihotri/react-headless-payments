@@ -7,4 +7,7 @@ export { usePlans } from './usePlans';
 export { useSubscription } from './useSubscription';
 export { useCheckout } from './useCheckout';
 export { useBilling } from './useBilling';
-export type { UseCheckoutOptions } from './useCheckout';
+export { useCheckoutStatus } from './useCheckoutStatus';
+export type { UseCheckoutOptions, UseCheckoutCreate } from './useCheckout';
+export type { UseSubscriptionOptions, StatusLabels } from './useSubscription';
+export type { UseCheckoutStatusOptions, UseCheckoutStatusResult } from './useCheckoutStatus';

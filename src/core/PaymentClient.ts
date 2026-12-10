@@ -4,23 +4,43 @@
  */
 
 import type {
-  AccessType,
   ApiResponse,
+  AuthMode,
+  AuthTokenGetter,
   BillingInterval,
   CancelOptions,
   CheckoutRequest,
   CheckoutResponse,
   CheckoutStatus,
+  FormatOptions,
   PaymentConfig,
   PaymentEndpoints,
+  PaymentLogger,
   Plan,
   PlansResponse,
   Subscription,
   SubscriptionResponse,
 } from './types';
-import { PaymentError, getErrorCodeFromStatus } from './errors';
+import { PaymentError, getErrorCodeFromStatus, messageFromBody } from './errors';
+import { normalizePlans, normalizeSubscription } from './access';
 
-const DEFAULT_ENDPOINTS: PaymentEndpoints = {
+// Re-exported from here for backward compatibility (1.5.x imported them from PaymentClient).
+export {
+  normalizePlans,
+  normalizeSubscription,
+  hasRecurringSubscription,
+  hasActiveAccess,
+  getAccessType,
+  getEffectivePlanId,
+  getBillingInterval,
+  getAccessExpiresAt,
+  effectiveAccess,
+  isWithinPlanLimit,
+  parseServerDate,
+} from './access';
+export type { AccessOptions } from './access';
+
+export const DEFAULT_ENDPOINTS: PaymentEndpoints = {
   plans: '/plans',
   subscription: '/subscription',
   checkout: '/checkout',
@@ -32,86 +52,11 @@ const DEFAULT_ENDPOINTS: PaymentEndpoints = {
 };
 
 const DEFAULT_TIMEOUT_MS = 30000;
-
-/** Statuses under which a plan grants access (pre-0.3.0 `is_subscribed`). */
-const ACCESS_STATUSES = new Set(['active', 'trialing']);
+const DEFAULT_NAVIGATION_TIMEOUT_MS = 5000;
 
 const isBrowser = (): boolean => typeof window !== 'undefined' && typeof window.location !== 'undefined';
 
-/**
- * Normalize the backend's plans payload into an array.
- *
- * flask-headless-payments returns `{"plans": {"pro": {...}, "free": {...}}}`.
- * Before 1.6.0 that object was passed through typed as `Plan[]`, so
- * `plans.map` / `plans.find` threw at runtime.
- */
-export function normalizePlans(raw: PlansResponse['plans'] | null | undefined): Plan[] {
-  if (!raw) return [];
-  if (Array.isArray(raw)) {
-    return raw.map((plan) => ({ ...plan, id: plan.id ?? (plan as any).key ?? plan.name }));
-  }
-  if (typeof raw === 'object') {
-    return Object.entries(raw).map(([key, plan]) => ({ ...(plan as any), id: (plan as any)?.id ?? key }));
-  }
-  return [];
-}
-
-/**
- * Normalize a subscription payload: fill `plan` from `plan_name` (the backend
- * never sends `plan`) and `status` from `plan_status`.
- */
-export function normalizeSubscription(raw: Partial<Subscription> | null | undefined): Subscription | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const plan = raw.plan ?? raw.plan_name ?? 'free';
-  const status = (raw.status ?? raw.plan_status ?? undefined) as Subscription['status'];
-  return { ...raw, plan, plan_name: raw.plan_name ?? plan, status } as Subscription;
-}
-
-/**
- * True only for a live recurring subscription.
- *
- * Works against both backends: 0.3.0+ sends `has_recurring_subscription`;
- * older ones sent `is_subscribed` with the broader "status grants access"
- * meaning, so also require a `stripe_subscription_id` when that field is
- * present. A one-time pass holder (active, no subscription id) is therefore
- * never reported as a subscriber.
- */
-export function hasRecurringSubscription(sub: Subscription | null | undefined): boolean {
-  if (!sub) return false;
-  if (typeof sub.has_recurring_subscription === 'boolean') return sub.has_recurring_subscription;
-  const status = sub.plan_status ?? sub.status;
-  if (typeof sub.is_subscribed !== 'boolean') {
-    // No flag at all (custom backend): derive from status and subscription id.
-    return !!sub.stripe_subscription_id && !!status && ACCESS_STATUSES.has(status);
-  }
-  if (!sub.is_subscribed) return false;
-  if ('stripe_subscription_id' in sub) return !!sub.stripe_subscription_id;
-  return true;
-}
-
-/** Whether the user's plan currently grants paid access (pass, trial or subscription). */
-export function hasActiveAccess(sub: Subscription | null | undefined): boolean {
-  if (!sub) return false;
-  if (typeof sub.has_active_access === 'boolean') return sub.has_active_access;
-  const status = sub.plan_status ?? sub.status;
-  if (status) return ACCESS_STATUSES.has(status);
-  return !!sub.is_subscribed;
-}
-
-/** Access classification, derived locally when the backend predates 0.3.0. */
-export function getAccessType(sub: Subscription | null | undefined): AccessType {
-  if (!sub) return 'none';
-  if (sub.access_type) return sub.access_type;
-  const status = sub.plan_status ?? sub.status;
-  const hasSubId = !!sub.stripe_subscription_id;
-  if (status === 'trialing') return 'trial';
-  if (status === 'active') {
-    if (hasSubId) return 'subscription';
-    return (sub.plan_name ?? sub.plan ?? 'free') !== 'free' ? 'non_recurring' : 'none';
-  }
-  if (status === 'past_due' && hasSubId) return 'past_due';
-  return 'none';
-}
+const silentLogger: PaymentLogger = { error: () => {}, warn: () => {}, debug: () => {} };
 
 /** Number of minor-unit digits for a currency (2 for USD, 0 for JPY, 3 for KWD). */
 export function currencyExponent(currency: string, locale = 'en-US'): number {
@@ -123,10 +68,16 @@ export function currencyExponent(currency: string, locale = 'en-US'): number {
   }
 }
 
+/** Resolved client config. Function-valued options stay optional. */
+export type ResolvedPaymentConfig = Required<
+  Omit<PaymentConfig, 'fetch' | 'onUnauthorized' | 'logger' | 'endpoints' | 'authTokenGetter'>
+> & Pick<PaymentConfig, 'fetch' | 'onUnauthorized' | 'logger' | 'endpoints'>;
+
 export class PaymentClient {
-  private config: Required<PaymentConfig>;
+  private config: ResolvedPaymentConfig;
   private endpoints: PaymentEndpoints;
-  private authTokenGetter: (() => string | null) | null = null;
+  private authTokenGetter: AuthTokenGetter | null = null;
+  private logger: PaymentLogger;
 
   constructor(config: PaymentConfig) {
     if (!config || !config.apiBaseUrl) {
@@ -143,26 +94,60 @@ export class PaymentClient {
       customHeaders: config.customHeaders ?? {},
       debug: config.debug ?? false,
       timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      authMode: config.authMode ?? 'bearer',
+      credentials: config.credentials ?? 'include',
+      freePlanId: config.freePlanId ?? 'free',
+      trimWholeAmounts: config.trimWholeAmounts ?? false,
+      navigationTimeoutMs: config.navigationTimeoutMs ?? DEFAULT_NAVIGATION_TIMEOUT_MS,
+      endpoints: config.endpoints,
+      fetch: config.fetch,
+      onUnauthorized: config.onUnauthorized,
+      logger: config.logger,
     };
-    this.endpoints = { ...DEFAULT_ENDPOINTS };
+    this.endpoints = { ...DEFAULT_ENDPOINTS, ...(config.endpoints ?? {}) };
+    if (config.authTokenGetter) this.authTokenGetter = config.authTokenGetter;
+    this.logger = config.logger === false ? silentLogger : config.logger ?? console;
 
     if (this.config.debug) {
-      console.log('[PaymentClient] Initialized with config:', { ...this.config, customHeaders: '[redacted]' });
+      this.debugLog('[PaymentClient] Initialized with config:', {
+        ...this.config,
+        customHeaders: '[redacted]',
+        fetch: this.config.fetch ? '[custom]' : undefined,
+        logger: undefined,
+        onUnauthorized: undefined,
+      });
     }
   }
 
-  setAuthTokenGetter(getter: (() => string | null) | null): void {
+  /** The logger this client writes to (`console` unless configured). */
+  getLogger(): PaymentLogger {
+    return this.logger;
+  }
+
+  private debugLog(...args: any[]) {
+    if (!this.config.debug) return;
+    (this.logger.debug ?? this.logger.error)(...args);
+  }
+
+  setAuthTokenGetter(getter: AuthTokenGetter | null): void {
     this.authTokenGetter = getter;
   }
 
-  private getAuthToken(): string | null {
+  setAuthMode(mode: AuthMode): void {
+    this.config.authMode = mode;
+  }
+
+  private async getAuthToken(): Promise<string | null> {
     if (this.authTokenGetter) {
       try {
-        return this.authTokenGetter();
+        return (await this.authTokenGetter()) || null;
       } catch {
         return null;
       }
     }
+    // Cookie sessions must not pick up a stale bearer token from storage:
+    // flask-jwt-extended would reject it before looking at the cookie.
+    if (this.config.authMode === 'cookie') return null;
     // Fallback: localStorage. Access can throw (Safari private mode,
     // storage disabled, sandboxed iframes) and does not exist during SSR.
     if (typeof window === 'undefined') return null;
@@ -177,10 +162,10 @@ export class PaymentClient {
     return `${this.config.apiBaseUrl}${this.config.apiPrefix}${endpoint}`;
   }
 
-  private createHeaders(hasBody: boolean): Record<string, string> {
+  private async createHeaders(hasBody: boolean): Promise<Record<string, string>> {
     const headers: Record<string, string> = { ...this.config.customHeaders };
     if (hasBody) headers['Content-Type'] = 'application/json';
-    const token = this.getAuthToken();
+    const token = await this.getAuthToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;
     return headers;
   }
@@ -188,17 +173,17 @@ export class PaymentClient {
   /**
    * Authenticated JSON request with a timeout.
    *
-   * 401 handling is left to the host app (the auth provider owns refresh).
-   * An empty or non-JSON success body resolves to `{}` instead of being
-   * misreported as a network error.
+   * 401 handling is left to the host app (the auth provider owns refresh);
+   * `onUnauthorized` is called so it can react. An empty or non-JSON success
+   * body resolves to `{}` instead of being misreported as a network error.
    */
   private async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
     const url = this.getUrl(endpoint);
-    const headers = this.createHeaders(options.body != null);
+    const external = options.signal;
+    if (external?.aborted) throw new PaymentError('ABORTED', 'Request aborted');
 
-    if (this.config.debug) {
-      console.log('[PaymentClient] Request:', options.method ?? 'GET', url);
-    }
+    const headers = await this.createHeaders(options.body != null);
+    this.debugLog('[PaymentClient] Request:', options.method ?? 'GET', url);
 
     const controller = new AbortController();
     let timedOut = false;
@@ -207,18 +192,20 @@ export class PaymentClient {
       controller.abort();
     }, this.config.timeoutMs);
 
-    const external = options.signal;
     const onExternalAbort = () => controller.abort();
     if (external) {
       if (external.aborted) controller.abort();
       else external.addEventListener('abort', onExternalAbort, { once: true });
     }
 
+    const fetchImpl = this.config.fetch ?? globalThis.fetch;
     try {
-      const response = await fetch(url, {
+      // The signal may have been aborted while the token getter was awaited.
+      if (controller.signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      const response = await fetchImpl(url, {
         ...options,
         headers: { ...headers, ...(options.headers as Record<string, string> | undefined) },
-        credentials: 'include',
+        credentials: this.config.credentials,
         signal: controller.signal,
       });
 
@@ -233,12 +220,20 @@ export class PaymentClient {
       }
 
       if (!response.ok) {
-        throw new PaymentError(
+        const error = new PaymentError(
           getErrorCodeFromStatus(response.status),
-          data?.error || data?.message || `Request failed: ${response.status}`,
+          messageFromBody(data, response.status),
           response.status,
           data
         );
+        if (response.status === 401) {
+          try {
+            this.config.onUnauthorized?.(error);
+          } catch (callbackError) {
+            this.logger.error('[PaymentClient] onUnauthorized threw:', callbackError);
+          }
+        }
+        throw error;
       }
       return data as T;
     } catch (error: any) {
@@ -256,14 +251,16 @@ export class PaymentClient {
     }
   }
 
-  async getPlans(options: { signal?: AbortSignal } = {}): Promise<Plan[]> {
+  async getPlans<TPlan extends Plan = Plan>(options: { signal?: AbortSignal } = {}): Promise<TPlan[]> {
     const response = await this.request<PlansResponse>(this.endpoints.plans, { signal: options.signal });
-    return normalizePlans(response?.plans);
+    return normalizePlans<TPlan>(response?.plans);
   }
 
-  async getSubscription(options: { signal?: AbortSignal } = {}): Promise<Subscription | null> {
+  async getSubscription<TSub extends Subscription = Subscription>(
+    options: { signal?: AbortSignal } = {}
+  ): Promise<TSub | null> {
     const response = await this.request<SubscriptionResponse>(this.endpoints.subscription, { signal: options.signal });
-    return normalizeSubscription(response?.subscription);
+    return normalizeSubscription<TSub>(response?.subscription);
   }
 
   /** Poll after the Stripe redirect: is the purchase applied yet? */
@@ -289,8 +286,9 @@ export class PaymentClient {
     else delete requestData.success_url;
     if (cancelUrl) requestData.cancel_url = cancelUrl;
     else delete requestData.cancel_url;
-    if (requestData.trial_days === undefined) delete requestData.trial_days;
-    if (requestData.billing_interval === undefined) delete requestData.billing_interval;
+    for (const key of ['trial_days', 'billing_interval', 'promo_code', 'metadata', 'ui_mode'] as const) {
+      if (requestData[key] === undefined) delete requestData[key];
+    }
 
     return this.request<CheckoutResponse>(this.endpoints.checkout, {
       method: 'POST',
@@ -313,6 +311,11 @@ export class PaymentClient {
     });
   }
 
+  /**
+   * Change plan. Without `billingInterval` the server keeps its default
+   * (monthly on flask-headless-payments); the provider fills in the current
+   * subscription's interval when it knows it.
+   */
   async upgradeSubscription(newPlan: string, billingInterval?: BillingInterval): Promise<ApiResponse> {
     return this.request<ApiResponse>(this.endpoints.upgrade, {
       method: 'POST',
@@ -321,17 +324,20 @@ export class PaymentClient {
   }
 
   /**
-   * Format an amount given in MAJOR units (e.g. 7.99 dollars).
-   * Kept for backward compatibility; prefer `formatMinorUnits` for backend amounts.
+   * Format an amount given in MAJOR units (e.g. 7.99 dollars). Shows the
+   * currency's usual decimals ($8.00, not $8) unless `trimWholeAmounts`.
    */
-  formatCurrency(amount: number, currency?: string): string {
+  formatCurrency(amount: number, currency?: string, options: FormatOptions = {}): string {
     const code = (currency || this.config.currency).toUpperCase();
+    const exponent = Math.max(currencyExponent(code, this.config.locale), 0);
+    const trim = options.trimWholeAmounts ?? this.config.trimWholeAmounts;
+    const whole = Number.isInteger(amount);
     try {
       return new Intl.NumberFormat(this.config.locale, {
         style: 'currency',
         currency: code,
-        minimumFractionDigits: 0,
-        maximumFractionDigits: Math.max(currencyExponent(code, this.config.locale), 0),
+        minimumFractionDigits: trim && whole ? 0 : exponent,
+        maximumFractionDigits: exponent,
       }).format(amount);
     } catch {
       return `${amount} ${code}`;
@@ -342,13 +348,15 @@ export class PaymentClient {
    * Format an amount given in the currency's MINOR unit, as Stripe and the
    * backend plans store it (799 USD -> "$7.99", 500 JPY -> "¥500").
    */
-  formatMinorUnits(amount: number, currency?: string): string {
+  formatMinorUnits(amount: number, currency?: string, options: FormatOptions = {}): string {
     const code = (currency || this.config.currency).toUpperCase();
     const exponent = currencyExponent(code, this.config.locale);
-    return this.formatCurrency(amount / Math.pow(10, exponent), code);
+    // Round away float noise (1999 / 100 = 19.990000000000002).
+    const major = Number((amount / Math.pow(10, exponent)).toFixed(exponent));
+    return this.formatCurrency(major, code, options);
   }
 
-  getConfig(): Required<PaymentConfig> {
+  getConfig(): ResolvedPaymentConfig {
     return { ...this.config };
   }
 }

@@ -90,7 +90,9 @@ describe('PaymentClient requests', () => {
     expect(err).toBeInstanceOf(PaymentError);
     expect(err.code).toBe('CONFLICT');
     expect(err.statusCode).toBe(409);
-    expect(err.message).toBe('already_subscribed');
+    // 0.2.x sends a bare code: it becomes serverCode, and the message is human text.
+    expect(err.serverCode).toBe('already_subscribed');
+    expect(err.message).toBe('You already have an active subscription.');
   });
 
   it('maps 503 to SERVICE_UNAVAILABLE and a non-JSON error body to its text', async () => {
@@ -165,7 +167,7 @@ describe('currency formatting', () => {
     expect(currencyExponent('jpy')).toBe(0);
     expect(c.formatMinorUnits(799, 'usd')).toBe('$7.99');
     expect(c.formatMinorUnits(500, 'jpy')).toBe('¥500');
-    expect(c.formatMinorUnits(1500, 'eur')).toBe('€15');
+    expect(c.formatMinorUnits(1500, 'eur')).toBe('€15.00');
   });
 
   it('keeps formatCurrency in major units and never throws on a bad code', () => {

@@ -234,8 +234,9 @@ describe('PaymentProvider', () => {
     );
     await act(async () => { await hook.createCheckout('pro', { billingInterval: 'year' }); });
     expect(hook!.loading).toBe(false);
-    expect(hook!.error).toBe('already_subscribed');
-    expect(onError).toHaveBeenCalledWith('already_subscribed');
+    // Not the literal code any more (finding 9).
+    expect(hook!.error).toBe('You already have an active subscription.');
+    expect(onError).toHaveBeenCalledWith('You already have an active subscription.');
     const body = JSON.parse((fetchMock.mock.calls[0] as any)[1].body);
     expect(body.billing_interval).toBe('year');
     expect(body.trial_days).toBeUndefined();

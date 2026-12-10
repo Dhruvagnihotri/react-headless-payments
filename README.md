@@ -46,6 +46,9 @@ export default function RootLayout({ children }) {
               apiPrefix: '/api/payments', // optional, this is default
             }}
             authTokenGetter={() => localStorage.getItem('auth_access_token')}
+            // Recommended: tell the provider who is signed in, so it fetches
+            // on login and clears on logout (see "Auth integration" below).
+            // userKey={user?.id ?? null}
           >
             {children}
           </PaymentProvider>
@@ -62,7 +65,7 @@ export default function RootLayout({ children }) {
 import { usePlans } from '@headlesskits/react-headless-payments';
 
 export function PricingTable() {
-  const { plans, loading, formatCurrency } = usePlans();
+  const { plans, loading, formatMinorUnits } = usePlans();
 
   if (loading) return <div>Loading plans...</div>;
 
@@ -72,7 +75,10 @@ export function PricingTable() {
         <div key={plan.id} className="pricing-card">
           <h3>{plan.name}</h3>
           <p className="price">
-            {formatCurrency(plan.price)}/{plan.interval}
+            {/* Prices are in minor units (799 = $7.99). The backend does not
+                send an interval, so label it yourself. */}
+            {formatMinorUnits(plan.price, plan.currency)}
+            {plan.mode === 'payment' ? ' once' : '/month'}
           </p>
           <p>{plan.description}</p>
           <CheckoutButton plan={plan.id} />
@@ -189,9 +195,16 @@ const {
   plansLoading,
   subscription,
   subscriptionLoading,
-  hasSubscription,
+  hasSubscription,        // live recurring subscription
+  hasActiveAccess,        // paid access now (subscription, trial or pass)
+  accessType,
   isOnTrial,
-  
+  effectivePlanId,        // plan whose features apply now
+  effectivePlan,
+  billingInterval,
+  accessExpiresAt,
+  entitlements,
+
   // Actions
   createCheckout,
   openPortal,
@@ -199,9 +212,19 @@ const {
   upgradeSubscription,
   refreshSubscription,
   refreshPlans,
-  
+  clearSubscription,
+  getCheckoutStatus,
+
+  // Gating
+  hasFeature,
+  hasEntitlement,
+  isWithinLimit,
+  isOnPlan,
+  canUpgrade,
+
   // Utilities
-  formatCurrency,
+  formatCurrency,         // major units
+  formatMinorUnits,       // minor units, as plan prices are stored
 } = usePayments();
 ```
 
@@ -240,7 +263,9 @@ const { createCheckout, loading, error } = useCheckout({
 });
 
 // Use it
-await createCheckout('pro_plan', 14); // 14-day trial
+await createCheckout('pro', { billingInterval: 'year', promoCode: 'SPRING' });
+// Trial length is decided by the backend; the legacy createCheckout(plan, trialDays)
+// form still compiles but flask-headless-payments 0.3.0 ignores client trial days.
 ```
 
 #### useBilling
@@ -259,7 +284,7 @@ const { openBillingPortal, loading } = useBilling();
 import { usePlans, useCheckout } from '@headlesskits/react-headless-payments';
 
 export function PricingTable() {
-  const { plans, formatCurrency } = usePlans();
+  const { plans, formatMinorUnits } = usePlans();
   const { createCheckout, loading } = useCheckout();
 
   return (
@@ -268,8 +293,8 @@ export function PricingTable() {
         <div key={plan.id} className="border rounded-lg p-6">
           <h3 className="text-2xl font-bold">{plan.name}</h3>
           <p className="text-4xl font-bold my-4">
-            {formatCurrency(plan.price)}
-            <span className="text-sm text-gray-500">/{plan.interval}</span>
+            {formatMinorUnits(plan.price, plan.currency)}
+            <span className="text-sm text-gray-500">/month</span>
           </p>
           
           {plan.features && (
@@ -390,13 +415,13 @@ import { useSubscription } from '@headlesskits/react-headless-payments';
 import Link from 'next/link';
 
 export function PremiumFeature({ children }: { children: React.ReactNode }) {
-  // Gate on access, not on recurrence: hasActiveAccess is true for
-  // subscribers, trials and one-time passes alike.
-  const { hasActiveAccess, currentPlan } = useSubscription();
+  // Gate on the effective plan: the paid plan while access is granted
+  // (subscription, trial or one-time pass), otherwise the free plan.
+  const { isOnPlan, hasEntitlement } = useSubscription();
 
-  const isPro = currentPlan === 'pro' || currentPlan === 'enterprise';
+  const allowed = hasEntitlement('premium') || isOnPlan('pro') || isOnPlan('enterprise');
 
-  if (!hasActiveAccess || !isPro) {
+  if (!allowed) {
     return (
       <div className="blur-sm relative">
         {children}
@@ -470,27 +495,58 @@ interface PaymentProviderProps {
     currency?: string;                    // Default: 'usd'
     locale?: string;                      // Default: 'en-US'
     debug?: boolean;
+    timeoutMs?: number;                   // Default: 30000
+    endpoints?: Partial<PaymentEndpoints>; // Override individual paths
+    fetch?: typeof fetch;                 // Custom fetch
+    onUnauthorized?: (error: PaymentError) => void; // Any 401
+    logger?: PaymentLogger | false;       // Default: console
+    authMode?: 'bearer' | 'cookie';       // Default: 'bearer'
+    credentials?: RequestCredentials;     // Default: 'include'
+    freePlanId?: string;                  // Default: 'free'
+    trimWholeAmounts?: boolean;           // Default: false ($8.00, not $8)
+    navigationTimeoutMs?: number;         // Default: 5000 (0 disables)
   };
-  authTokenGetter?: () => string | null;  // Required for authenticated requests
+  authTokenGetter?: () => string | null | Promise<string | null>;
+  isAuthenticated?: boolean;              // Authoritative signed-in state
+  authMode?: 'bearer' | 'cookie';         // Overrides config.authMode
+  userKey?: string | number | null;       // Signed-in user's id
+  autoFetchOnMount?: boolean;             // Default: false
+  autoFetchOnAuth?: boolean;              // Default: true
   onCheckoutSuccess?: (url: string) => void;
   onCheckoutError?: (error: string) => void;
-  onSubscriptionChange?: (subscription: Subscription | null) => void;
+  onSubscriptionChange?: (subscription: Subscription | null) => void; // content changes only
+  onCheckoutStart?: (e: { plan: string; options: CheckoutOptions }) => void;
+  onPortalOpen?: (e: { url: string }) => void;
+  onCancel?: (e: { atPeriodEnd: boolean }) => void;
+  onUpgrade?: (e: { plan: string; billingInterval?: 'month' | 'year' }) => void;
+  onError?: (error: unknown, context: { operation: PaymentOperation }) => void;
 }
+```
+
+`PaymentProvider<TPlan, TSub>` and `usePayments<TPlan, TSub>()` accept your own
+plan and subscription types for custom backend fields:
+
+```tsx
+interface MyPlan extends Plan { seats: number }
+const { plans } = usePayments<MyPlan>();
+plans[0]?.seats;
 ```
 
 ### Plan Type
 
 ```typescript
 interface Plan {
-  id: string;
+  id: string;                    // the backend's plan key
   name: string;
   description?: string;
-  price: number;
+  price: number;                 // minor units (cents)
   currency: string;
-  interval: 'month' | 'year';
-  stripe_price_id: string;
+  interval?: 'month' | 'year';   // optional: the backend does not send it
+  mode?: 'subscription' | 'payment'; // 0.3.0: 'payment' is a one-time product
+  access_days?: number | null;   // 0.3.0, one-time products
+  stripe_price_id?: string;
   features?: string[];
-  limits?: Record<string, number>;
+  limits?: Record<string, number | string>;
 }
 ```
 
@@ -510,20 +566,49 @@ interface Subscription {
   access_type?: 'subscription' | 'trial' | 'non_recurring' | 'past_due' | 'none';
   is_on_trial?: boolean;
   days_until_renewal?: number | null;
+  billing_interval?: 'month' | 'year' | null; // backend 0.3.0+
+  effective_plan?: string;              // backend 0.3.0+
+  access_expires_at?: string | null;    // backend 0.3.0+
+  entitlements?: string[];              // backend 0.3.0+
 }
 ```
 
-### Logout and user switches
+The 0.3.0 fields are derived on the client for older backends, so the context
+values (`effectivePlanId`, `billingInterval`, `accessExpiresAt`,
+`entitlements`) are always filled in.
 
-Pass the signed-in user's id as `userKey` so the provider clears the previous
-user's subscription immediately on logout or switch:
+### Auth integration: login, logout and cookie sessions
+
+The provider has to know when someone signs in or out. Give it your auth
+state:
 
 ```tsx
-<PaymentProvider config={config} authTokenGetter={getToken} userKey={user?.id ?? null}>
+const { user, isAuthenticated, getAccessToken } = useAuth();
+
+<PaymentProvider
+  config={config}
+  authTokenGetter={getAccessToken}   // may be async
+  isAuthenticated={isAuthenticated}  // decides whether to fetch
+  userKey={user?.id ?? null}         // clears on logout or user switch
+>
 ```
 
-Without `userKey`, the provider clears on token removal and on a change of the
-JWT `sub` claim, which it can only notice when it re-renders.
+- Sign-in seen after mount (`isAuthenticated` false to true, `userKey` null to
+  a value, or a sync getter that starts returning a token): the subscription
+  is fetched. Turn this off with `autoFetchOnAuth={false}`. It is independent
+  of `autoFetchOnMount`, which only controls the fetch at mount.
+- Logout (`isAuthenticated` true to false, `userKey` to null, or the token
+  disappearing): the subscription is cleared. A change between two users
+  clears and refetches.
+- **Cookie sessions.** When the session is an httpOnly cookie, the getter
+  returns null. Pass `isAuthenticated`, or `authMode="cookie"`, so the
+  provider still fetches. Requests are sent with `credentials: 'include'`, a
+  401 is treated as signed out, and the `auth_access_token` localStorage
+  fallback is never read in cookie mode.
+
+Without any of these props the provider only notices changes when it
+re-renders, and a getter that reads localStorage cannot tell it that a login
+happened.
 
 ### Access vs subscription (1.6.0)
 
@@ -536,20 +621,123 @@ JWT `sub` claim, which it can only notice when it re-renders.
 These are computed correctly against both flask-headless-payments 0.3.0+ and
 older backends (which reported pass holders as `is_subscribed: true`).
 
+### Feature gating (effective plan)
+
+All gating helpers use the **effective plan**: the user's plan while it grants
+access, otherwise the free plan (`config.freePlanId`, default `free`).
+
+```tsx
+const { hasFeature, hasEntitlement, isWithinLimit, isOnPlan, effectivePlanId } = usePayments();
+
+hasFeature('export');          // listed on the effective plan's features
+hasEntitlement('export');      // server entitlements (0.3.0), else plan features
+isWithinLimit('files', used);  // missing limit, -1 or 'unlimited' means no limit
+isOnPlan('pro');               // false for a canceled pro user
+```
+
+Free users get the free plan's features and limits; a canceled or expired pro
+user gets them too. `useSubscription().isPro` / `isFree` follow the same rule,
+while `currentPlan` keeps the stored plan name for display.
+
+The same rules are available without React from `/core`, for server
+components and middleware:
+
+```ts
+import { effectiveAccess } from '@headlesskits/react-headless-payments/core';
+
+const access = effectiveAccess(subscription, plans); // plans: array or the backend map
+if (!access.entitlements.includes('export')) redirect('/pricing');
+```
+
 ### Plans, prices and currencies
 
 `plans` is always an array; the backend's `{ pro: {...} }` map is converted
-with `id` taken from the key. Backend prices are in minor units (cents), so
-format them with `formatMinorUnits(plan.price, plan.currency)`, which handles
-zero-decimal currencies such as JPY. `formatCurrency` takes major units.
+with `id` taken from the key. Array-shaped plans need an `id`, `key` or `slug`
+(the display name is never used as an id). Backend prices are in minor units
+(cents), so format them with `formatMinorUnits(plan.price, plan.currency)`,
+which handles zero-decimal currencies such as JPY. `formatCurrency` takes
+major units. Both show the currency's usual decimals ($8.00); pass
+`{ trimWholeAmounts: true }` for $8.
 
 ### Checkout status after the Stripe redirect
 
 ```tsx
-const { getCheckoutStatus } = usePayments();
-const status = await getCheckoutStatus(new URLSearchParams(location.search).get('session_id') ?? undefined);
-if (status.ready && status.plan !== 'free') { /* done */ }
+import { useCheckoutStatus } from '@headlesskits/react-headless-payments';
+
+const sessionId = useSearchParams().get('session_id');
+const { ready, timedOut, status, error } = useCheckoutStatus(sessionId, {
+  intervalMs: 1500,   // first delay, grows by `backoff` (1.5) up to maxIntervalMs (10000)
+  timeoutMs: 60000,
+});
+// When ready, the provider's subscription is refreshed (refreshOnReady: true).
 ```
+
+Requests are aborted on unmount. Retryable errors keep polling; others stop it.
+For manual polling, `getCheckoutStatus(sessionId, { signal })` accepts an
+AbortSignal.
+
+### One-time products and Embedded Checkout (backend 0.3.0)
+
+Plans with `mode: 'payment'` are one-time purchases; `createCheckout(planId)`
+works the same and does not send a billing interval for them.
+
+```tsx
+const { clientSecret } = await createCheckout('pro', { uiMode: 'embedded' });
+// Mount Stripe's <EmbeddedCheckout> with clientSecret. No redirect happens.
+```
+
+`promoCode` is sent as `promo_code`. `metadata` is not trusted by the server:
+0.2.x ignores it and 0.3.0 never acts on it, so do not put anything there the
+server should rely on.
+
+### Errors
+
+Failed calls throw `PaymentError` with `code` (from the HTTP status, e.g.
+`CONFLICT`), `serverCode` (the backend's snake_case code, e.g.
+`already_subscribed`), a human `message`, `statusCode` and `retryable`.
+
+```ts
+import { isPaymentError, isRetryableError } from '@headlesskits/react-headless-payments';
+
+try {
+  await upgradeSubscription('business');
+} catch (e) {
+  if (isPaymentError(e) && e.serverCode === 'requires_action') {
+    window.location.href = e.hostedInvoiceUrl!; // or confirm e.clientSecret with Stripe.js
+  } else if (isRetryableError(e)) {
+    // try again later
+  }
+}
+```
+
+Use `isPaymentError` rather than `instanceof`: it also works when an app ends
+up with two copies of the package (CJS and ESM, or two versions).
+
+### Extending the client
+
+```tsx
+<PaymentProvider
+  config={{
+    apiBaseUrl,
+    endpoints: { subscription: '/me/subscription' }, // custom paths
+    fetch: instrumentedFetch,
+    onUnauthorized: () => auth.refresh(),
+    logger: { error: Sentry.captureException }, // or false
+  }}
+  onCheckoutStart={({ plan }) => analytics.track('checkout_start', { plan })}
+  onError={(error, { operation }) => analytics.track('payment_error', { operation })}
+>
+```
+
+`useSubscription({ labels: { past_due: 'Payment due' } })` renames or
+translates `statusLabel`; `status` is the raw backend status. `statusColor` is
+deprecated: map `status` to your own styles.
+
+### React versions
+
+Tested with React 18. The package uses no React 18-only APIs without a
+fallback and does not import `react/jsx-runtime`, so React 17 and 19 are in
+the peer range, but React 17 is not covered by the test suite.
 
 ### Yearly billing, cancel mode, portal return URL
 
@@ -561,6 +749,28 @@ await openPortal('/settings/billing');
 
 Trial length is decided by the backend; the legacy `createCheckout(plan, trialDays)`
 form still compiles but the backend ignores client trial days by default.
+`upgradeSubscription(plan)` without an interval keeps the current
+subscription's interval when it is known.
+
+## Upgrading from 1.5.x
+
+Works with flask-headless-payments 0.2.x and 0.3.0. See CHANGELOG.md for the
+full list; the ones most likely to matter:
+
+- **Cookie sessions:** pass `isAuthenticated` (or `authMode="cookie"`) when
+  your token getter returns null, otherwise the subscription is never fetched.
+- **Fetch on login:** a sign-in seen after mount now fetches the subscription,
+  even with `autoFetchOnMount={false}`. Pass `userKey` or `isAuthenticated` so
+  the provider sees it; `autoFetchOnAuth={false}` restores 1.5.x behavior.
+- **`hasSubscription` vs `hasActiveAccess`:** `hasSubscription` is a live
+  recurring subscription (manage or cancel UI); gate features with
+  `hasActiveAccess`, `hasEntitlement` or `hasFeature`. On 0.2.x backends,
+  free users no longer count as having active access.
+- **Effective plan gating:** `hasFeature`, `isWithinLimit`, `isPro` and
+  `isFree` use the effective plan, so a canceled pro user gets free limits.
+- **Error text:** `error.message` is human text now; compare
+  `error.serverCode` instead of matching codes in the message.
+- **Prices:** `$8` renders as `$8.00` unless you pass `trimWholeAmounts`.
 
 ## 🤝 Contributing
 

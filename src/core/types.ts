@@ -3,7 +3,12 @@
  * Framework-agnostic types
  */
 
+import type { PaymentError } from './errors';
+
 export type BillingInterval = 'month' | 'year';
+
+/** `subscription` (recurring, the default) or `payment` (one-time purchase, flask-headless-payments 0.3.0+). */
+export type PlanMode = 'subscription' | 'payment';
 
 export interface Plan {
   /** Plan key (e.g. 'pro'). Filled from the object key when the backend returns a map. */
@@ -13,7 +18,15 @@ export interface Plan {
   /** Price in the currency's minor unit (cents for USD), as configured on the backend. */
   price: number;
   currency: string;
-  interval: BillingInterval;
+  /**
+   * Optional: flask-headless-payments does not send it (plans can carry both
+   * a monthly and a yearly price). Optional since 1.6.0.
+   */
+  interval?: BillingInterval;
+  /** 0.3.0+: `payment` for a one-time product. Missing means recurring. */
+  mode?: PlanMode;
+  /** 0.3.0+, one-time products: how many days of access a purchase grants. */
+  access_days?: number | null;
   stripe_price_id?: string;
   price_id?: string | null;
   priceId?: string;
@@ -73,6 +86,14 @@ export interface Subscription {
   access_type?: AccessType;
   is_on_trial?: boolean;
   days_until_renewal?: number | null;
+  /** 0.3.0+: interval of the live recurring subscription, or null. */
+  billing_interval?: BillingInterval | null;
+  /** 0.3.0+: `plan_name` while access is granted, otherwise the free plan id. */
+  effective_plan?: string;
+  /** 0.3.0+: when the current access ends (ISO UTC), or null if it renews or there is none. */
+  access_expires_at?: string | null;
+  /** 0.3.0+: feature names the user may use right now. */
+  entitlements?: string[];
 }
 
 export interface CheckoutRequest {
@@ -87,16 +108,35 @@ export interface CheckoutRequest {
   trial_days?: number;
   success_url?: string;
   cancel_url?: string;
+  /** 0.3.0+. Older backends ignore it. */
   promo_code?: string;
+  /**
+   * Not trusted by the server: flask-headless-payments ignores client
+   * metadata (0.2.x) or stores it as untrusted annotation. Never put
+   * anything here that the server should act on.
+   */
   metadata?: Record<string, any>;
+  /** 0.3.0+: `embedded` returns `{client_secret, session_id}` instead of `{url}`. */
+  ui_mode?: CheckoutUiMode;
 }
 
+/** `hosted` (redirect to Stripe, the default) or `embedded` (Stripe Embedded Checkout). */
+export type CheckoutUiMode = 'hosted' | 'embedded';
+
 export interface CheckoutOptions {
+  /** Ignored for one-time plans (`mode: 'payment'`). */
   billingInterval?: BillingInterval;
   successUrl?: string;
   cancelUrl?: string;
+  /** Sent as `promo_code`. Requires flask-headless-payments 0.3.0+; older backends ignore it. */
   promoCode?: string;
+  /** See CheckoutRequest.metadata: not trusted by the server. */
   metadata?: Record<string, any>;
+  /**
+   * `embedded`: do not redirect; `createCheckout` resolves with
+   * `{ clientSecret, sessionId }` for Stripe Embedded Checkout (0.3.0+).
+   */
+  uiMode?: CheckoutUiMode;
   /** @deprecated see CheckoutRequest.trial_days */
   trialDays?: number;
   /** Called with the Stripe Checkout URL right before the browser is redirected. */
@@ -104,8 +144,17 @@ export interface CheckoutOptions {
 }
 
 export interface CheckoutResponse {
-  url: string;
+  /** Hosted mode. */
+  url?: string;
   session_id?: string;
+  /** Embedded mode (0.3.0+). */
+  client_secret?: string;
+}
+
+/** Result of `createCheckout(plan, { uiMode: 'embedded' })`. */
+export interface EmbeddedCheckoutSession {
+  clientSecret: string;
+  sessionId?: string;
 }
 
 export interface CheckoutStatus {
@@ -145,8 +194,27 @@ export interface SubscriptionResponse {
   has_subscription?: boolean;
 }
 
+/** Where log output goes. Defaults to `console`; pass `false` to silence. */
+export interface PaymentLogger {
+  error: (...args: any[]) => void;
+  warn?: (...args: any[]) => void;
+  debug?: (...args: any[]) => void;
+}
+
+/** `bearer` (default): send `Authorization` from the token getter. `cookie`: rely on the session cookie. */
+export type AuthMode = 'bearer' | 'cookie';
+
+/** May be sync (localStorage) or async (react-headless-auth `getAccessToken`). */
+export type AuthTokenGetter = () => string | null | undefined | Promise<string | null | undefined>;
+
 export interface PaymentConfig {
   apiBaseUrl: string;
+  /**
+   * Bearer token source for core (non-React) use. Same as calling
+   * `client.setAuthTokenGetter()`; `<PaymentProvider authTokenGetter>` takes
+   * precedence when both are set.
+   */
+  authTokenGetter?: AuthTokenGetter;
   apiPrefix?: string;
   successUrl?: string;
   cancelUrl?: string;
@@ -157,6 +225,50 @@ export interface PaymentConfig {
   debug?: boolean;
   /** Request timeout in milliseconds (default 30000). */
   timeoutMs?: number;
+  /** Override individual endpoint paths (relative to `apiPrefix`). */
+  endpoints?: Partial<PaymentEndpoints>;
+  /** Custom fetch (tests, instrumentation, SSR polyfills). Defaults to the global fetch. */
+  fetch?: typeof fetch;
+  /** Called whenever a request comes back 401 (for example to trigger a token refresh). */
+  onUnauthorized?: (error: PaymentError) => void;
+  /** Default `console`. `false` silences all output. */
+  logger?: PaymentLogger | false;
+  /**
+   * `cookie`: never read the `auth_access_token` localStorage fallback, and
+   * do not require a token before fetching the subscription.
+   */
+  authMode?: AuthMode;
+  /** fetch `credentials` (default `include`, so session cookies are sent). */
+  credentials?: RequestCredentials;
+  /** Id of the free plan (default `free`), used to derive access on pre-0.3.0 backends. */
+  freePlanId?: string;
+  /** Format whole amounts without decimals ($8 instead of $8.00). Default false. */
+  trimWholeAmounts?: boolean;
+  /**
+   * How long a checkout or portal promise waits for the browser to leave the
+   * page before settling (default 5000 ms). A navigation cancelled by a
+   * beforeunload prompt would otherwise leave it pending forever.
+   */
+  navigationTimeoutMs?: number;
+}
+
+export interface FormatOptions {
+  /** Drop the decimals when the amount is whole ($8 instead of $8.00). */
+  trimWholeAmounts?: boolean;
+}
+
+/** Result of `effectiveAccess(subscription, plans)`. */
+export interface EffectiveAccess<TPlan extends Plan = Plan> {
+  /** Plan whose features and limits apply now: the paid plan while access is granted, else the free plan. */
+  planId: string;
+  plan: TPlan | undefined;
+  hasActiveAccess: boolean;
+  hasRecurringSubscription: boolean;
+  accessType: AccessType;
+  billingInterval: BillingInterval | null;
+  accessExpiresAt: string | null;
+  /** Server `entitlements` when sent, otherwise the effective plan's features. */
+  entitlements: string[];
 }
 
 export interface PaymentEndpoints {
