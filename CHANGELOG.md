@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.1
+
+### Fixed
+- **`useCheckoutStatus` awaits `refreshSubscription()` before marking `ready` and firing `onReady`.** Callbacks reading `useSubscription()` or navigating after `onReady` now see the refreshed subscription immediately. Also clamps the final retry timer against `deadline`.
+- **No duplicate `/subscription` fetch when `isAuthenticated` flips true before `userKey` resolves.** `PaymentProvider` suppresses the redundant second fetch when `userKey` transitions from `null` to an id for an already-fetched authenticated session, skips loading flicker when `userKey` changes while `isAuthenticated === false`, and clears `visibleSubscriptionLoading` immediately on logout even while a fetch is in flight.
+
 ## 1.6.0
 
 Works against flask-headless-payments 0.2.x and 0.3.0. Every 0.3.0 field the

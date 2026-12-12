@@ -96,16 +96,18 @@ function propTransition(
   prevKey: UserKey,
   key: UserKey,
   prevAuth: boolean | undefined,
-  auth: boolean | undefined
+  auth: boolean | undefined,
+  unkeyedAuthFetched = false
 ): { clear: boolean; signedIn: boolean } {
   let clear = false;
   let signedIn = false;
   if (keySeen && prevKey !== key) {
     if (key === null) clear = true;
-    else if (prevKey === null) signedIn = true;
-    else {
+    else if (prevKey === null) {
+      if (auth !== false && !(auth === true && unkeyedAuthFetched)) signedIn = true;
+    } else {
       clear = true;
-      signedIn = true;
+      if (auth !== false) signedIn = true;
     }
   }
   if (auth !== undefined && prevAuth !== undefined && prevAuth !== auth) {
@@ -307,6 +309,15 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
     }
   }, [client, commitSubscription, logger, reportError, resolveAuth]);
 
+  const lastUserKeyRef = useRef<UserKey>(null);
+  const userKeySeenRef = useRef(false);
+  const lastIsAuthenticatedRef = useRef<boolean | undefined>(undefined);
+  const authSessionFetchedRef = useRef(false);
+  const asyncGetterRef = useRef(false);
+  // `userKey={user?.id}` is undefined when signed out: treat it as null, or a
+  // logout (id -> undefined) would never clear the previous user's data.
+  const currentUserKey: UserKey = userKey === undefined ? null : userKey;
+
   useEffect(() => {
     if (!autoFetchOnMount) {
       setPlansLoading(false);
@@ -314,6 +325,9 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
       return;
     }
     refreshPlans();
+    if (isAuthenticatedRef.current === true && currentUserKey === null) {
+      authSessionFetchedRef.current = true;
+    }
     refreshSubscription();
     // Re-run when the client changes (config content), not on every getter identity change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -457,13 +471,6 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
    */
   const lastTokenPresentRef = useRef<boolean | null>(null);
   const lastSubjectRef = useRef<string | null>(null);
-  const lastUserKeyRef = useRef<UserKey>(null);
-  const userKeySeenRef = useRef(false);
-  const lastIsAuthenticatedRef = useRef<boolean | undefined>(undefined);
-  const asyncGetterRef = useRef(false);
-  // `userKey={user?.id}` is undefined when signed out: treat it as null, or a
-  // logout (id -> undefined) would never clear the previous user's data.
-  const currentUserKey: UserKey = userKey === undefined ? null : userKey;
 
   // The detection effect below runs after this render commits, and child
   // effects run before it. Without this, the render where the auth props
@@ -475,19 +482,33 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
     lastUserKeyRef.current,
     currentUserKey,
     lastIsAuthenticatedRef.current,
-    isAuthenticated
+    isAuthenticated,
+    authSessionFetchedRef.current
   );
   const visibleSubscription = pending.clear ? null : subscription;
-  const visibleSubscriptionLoading = subscriptionLoading || (pending.signedIn && autoFetchOnAuth);
+  const visibleSubscriptionLoading =
+    pending.clear && !pending.signedIn ? false : subscriptionLoading || (pending.signedIn && autoFetchOnAuth);
 
   useEffect(() => {
+    const prevKey = lastUserKeyRef.current;
     let { clear, signedIn } = propTransition(
       userKeySeenRef.current,
-      lastUserKeyRef.current,
+      prevKey,
       currentUserKey,
       lastIsAuthenticatedRef.current,
-      isAuthenticated
+      isAuthenticated,
+      authSessionFetchedRef.current
     );
+    if (clear) {
+      authSessionFetchedRef.current = false;
+    } else if (
+      prevKey === null &&
+      currentUserKey !== null &&
+      isAuthenticated === true &&
+      authSessionFetchedRef.current
+    ) {
+      authSessionFetchedRef.current = false;
+    }
     userKeySeenRef.current = true;
     lastUserKeyRef.current = currentUserKey;
     if (isAuthenticated !== undefined) lastIsAuthenticatedRef.current = isAuthenticated;
@@ -531,8 +552,14 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
       lastSubjectRef.current = null;
     }
 
-    if (clear) clearSubscription();
-    if (signedIn && autoFetchOnAuthRef.current) void refreshSubscription();
+    if (clear) {
+      authSessionFetchedRef.current = false;
+      clearSubscription();
+    }
+    if (signedIn && autoFetchOnAuthRef.current) {
+      authSessionFetchedRef.current = isAuthenticated === true && currentUserKey === null;
+      void refreshSubscription();
+    }
   });
 
   const formatCurrency = useCallback(

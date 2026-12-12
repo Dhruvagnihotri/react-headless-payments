@@ -77,9 +77,10 @@ export function useCheckoutStatus(
         const status = await getCheckoutStatus(sessionId, { signal: controller.signal });
         if (controller.signal.aborted) return;
         if (status?.ready) {
+          if (optionsRef.current.refreshOnReady !== false) await refreshSubscription();
+          if (controller.signal.aborted) return;
           setState({ status, ready: true, loading: false, timedOut: false, error: null });
           optionsRef.current.onReady?.(status);
-          if (optionsRef.current.refreshOnReady !== false) await refreshSubscription();
           return;
         }
         setState((prev) => ({ ...prev, status, error: null }));
@@ -91,11 +92,12 @@ export function useCheckoutStatus(
         }
         setState((prev) => ({ ...prev, error }));
       }
-      if (Date.now() + delay > deadline) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
         setState((prev) => ({ ...prev, loading: false, timedOut: true }));
         return;
       }
-      timer = setTimeout(poll, delay);
+      timer = setTimeout(poll, Math.min(delay, remaining));
       delay = Math.min(delay * Math.max(1, backoff), maxIntervalMs);
     };
     void poll();

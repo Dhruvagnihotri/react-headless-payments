@@ -115,6 +115,43 @@ describe('auth transitions are visible in the same render', () => {
     expect(ctx.subscription).toBeNull();
     expect(ctx.hasActiveAccess).toBe(false);
   });
+
+  it('fetches once when isAuthenticated flips true before userKey resolves, and clears loading immediately on logout', async () => {
+    const firstFetch = deferred<Response>();
+    const fetchMock = vi.fn(() => firstFetch.promise);
+    vi.stubGlobal('fetch', fetchMock);
+    const seen: Seen[] = [];
+    const Tree = ({ authed, id }: { authed: boolean; id?: number | null }) => (
+      <PaymentProvider config={{ apiBaseUrl: API }} isAuthenticated={authed} userKey={id ?? null} autoFetchOnMount={false}>
+        <Recorder tag={`${authed}:${id ?? 'null'}`} seen={seen} />
+      </PaymentProvider>
+    );
+
+    const { rerender } = render(<Tree authed={false} id={null} />);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Render 1: isAuthenticated flips true while userKey is still null.
+    rerender(<Tree authed={true} id={null} />);
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Render 2: userKey resolves for that same sign-in -> must NOT double-fetch.
+    rerender(<Tree authed={true} id={7} />);
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Mid-fetch logout must clear visible subscriptionLoading on the same render.
+    rerender(<Tree authed={false} id={null} />);
+    const outCommits = seen.filter((s) => s.tag === 'false:null').slice(1);
+    expect(outCommits.some((s) => s.loading === false)).toBe(true);
+    expect(ctx.subscriptionLoading).toBe(false);
+
+    // Cleanly settle the deferred promise and test userKey change while signed out.
+    await act(async () => { firstFetch.resolve(json({ subscription: PRO_SUB })); });
+    rerender(<Tree authed={false} id={8} />);
+    expect(seen.filter((s) => s.tag === 'false:8').every((s) => !s.loading)).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('handlers passed straight to onClick (1.5.x had no arguments)', () => {

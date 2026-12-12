@@ -560,7 +560,10 @@ describe('finding 14: callbacks, logger, polling, generics', () => {
       },
       '/subscription': () => json({ subscription: PRO_SUB }),
     });
-    const onReady = vi.fn();
+    const onReady = vi.fn(() => {
+      // refreshSubscription() must have already populated ctx before onReady fires.
+      expect(ctx.hasSubscription).toBe(true);
+    });
     let state!: ReturnType<typeof useCheckoutStatus>;
     function StatusProbe() {
       state = useCheckoutStatus('cs_1', { intervalMs: 5, backoff: 2, onReady });
@@ -573,7 +576,7 @@ describe('finding 14: callbacks, logger, polling, generics', () => {
       </PaymentProvider>
     );
     await waitFor(() => expect(state.ready).toBe(true));
-    await waitFor(() => expect(ctx.hasSubscription).toBe(true));
+    expect(ctx.hasSubscription).toBe(true);
     expect(polls).toBe(3);
     expect(onReady).toHaveBeenCalledTimes(1);
     expect(state.loading).toBe(false);
