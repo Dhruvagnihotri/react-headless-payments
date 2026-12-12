@@ -84,6 +84,37 @@ type AuthGuess = 'yes' | 'no' | 'unknown';
 const isPromiseLike = <T,>(value: unknown): value is PromiseLike<T> =>
   !!value && (typeof value === 'object' || typeof value === 'function') && typeof (value as any).then === 'function';
 
+type UserKey = string | number | null;
+
+/**
+ * Sign-in / logout implied by a change of the `userKey` and `isAuthenticated`
+ * props since the last render the provider processed. Pure, so the render can
+ * use it to hide stale state before the effect has acted on the change.
+ */
+function propTransition(
+  keySeen: boolean,
+  prevKey: UserKey,
+  key: UserKey,
+  prevAuth: boolean | undefined,
+  auth: boolean | undefined
+): { clear: boolean; signedIn: boolean } {
+  let clear = false;
+  let signedIn = false;
+  if (keySeen && prevKey !== key) {
+    if (key === null) clear = true;
+    else if (prevKey === null) signedIn = true;
+    else {
+      clear = true;
+      signedIn = true;
+    }
+  }
+  if (auth !== undefined && prevAuth !== undefined && prevAuth !== auth) {
+    if (auth) signedIn = true;
+    else clear = true;
+  }
+  return { clear, signedIn };
+}
+
 export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscription = Subscription>({
   children,
   config: userConfig,
@@ -344,7 +375,9 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
 
   const openPortal = useCallback(async (returnUrl?: string) => {
     try {
-      const response = await client.createPortalSession(returnUrl);
+      // 1.5.x took no argument, so `onClick={openPortal}` passes a click
+      // event here. Only a string is a return URL.
+      const response = await client.createPortalSession(typeof returnUrl === 'string' ? returnUrl : undefined);
       if (!response?.url) {
         throw new PaymentError('SUBSCRIPTION_ERROR', 'Billing portal session has no URL');
       }
@@ -424,38 +457,40 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
    */
   const lastTokenPresentRef = useRef<boolean | null>(null);
   const lastSubjectRef = useRef<string | null>(null);
-  const lastUserKeyRef = useRef<typeof userKey | undefined>(undefined);
+  const lastUserKeyRef = useRef<UserKey>(null);
   const userKeySeenRef = useRef(false);
   const lastIsAuthenticatedRef = useRef<boolean | undefined>(undefined);
   const asyncGetterRef = useRef(false);
+  // `userKey={user?.id}` is undefined when signed out: treat it as null, or a
+  // logout (id -> undefined) would never clear the previous user's data.
+  const currentUserKey: UserKey = userKey === undefined ? null : userKey;
+
+  // The detection effect below runs after this render commits, and child
+  // effects run before it. Without this, the render where the auth props
+  // change would show children the previous user's subscription (logout,
+  // switch) or "loaded, no subscription" (sign-in), so a gate could redirect
+  // a paying user to the paywall. Refs are only written in the effect.
+  const pending = propTransition(
+    userKeySeenRef.current,
+    lastUserKeyRef.current,
+    currentUserKey,
+    lastIsAuthenticatedRef.current,
+    isAuthenticated
+  );
+  const visibleSubscription = pending.clear ? null : subscription;
+  const visibleSubscriptionLoading = subscriptionLoading || (pending.signedIn && autoFetchOnAuth);
+
   useEffect(() => {
-    let clear = false;
-    let signedIn = false;
-
-    if (userKey !== undefined) {
-      if (userKeySeenRef.current) {
-        const prev = lastUserKeyRef.current;
-        if (prev !== userKey) {
-          if (userKey === null) clear = true;
-          else if (prev === null || prev === undefined) signedIn = true;
-          else {
-            clear = true;
-            signedIn = true;
-          }
-        }
-      }
-      userKeySeenRef.current = true;
-      lastUserKeyRef.current = userKey;
-    }
-
-    if (isAuthenticated !== undefined) {
-      const prev = lastIsAuthenticatedRef.current;
-      if (prev !== undefined && prev !== isAuthenticated) {
-        if (isAuthenticated) signedIn = true;
-        else clear = true;
-      }
-      lastIsAuthenticatedRef.current = isAuthenticated;
-    }
+    let { clear, signedIn } = propTransition(
+      userKeySeenRef.current,
+      lastUserKeyRef.current,
+      currentUserKey,
+      lastIsAuthenticatedRef.current,
+      isAuthenticated
+    );
+    userKeySeenRef.current = true;
+    lastUserKeyRef.current = currentUserKey;
+    if (isAuthenticated !== undefined) lastIsAuthenticatedRef.current = isAuthenticated;
 
     if (authTokenGetter && !asyncGetterRef.current) {
       let token: string | null = null;
@@ -510,10 +545,10 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
   );
 
   const access = useMemo(
-    () => effectiveAccess<TPlan>(subscription, plans, { freePlanId }),
-    [subscription, plans, freePlanId]
+    () => effectiveAccess<TPlan>(visibleSubscription, plans, { freePlanId }),
+    [visibleSubscription, plans, freePlanId]
   );
-  const isOnTrial = subscription?.is_on_trial ?? false;
+  const isOnTrial = visibleSubscription?.is_on_trial ?? false;
 
   const hasFeature = useCallback(
     (feature: string): boolean => !!access.plan?.features?.includes(feature),
@@ -536,8 +571,8 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
   const contextValue: PaymentContextValue<TPlan, TSub> = useMemo(() => ({
     plans,
     plansLoading,
-    subscription,
-    subscriptionLoading,
+    subscription: visibleSubscription,
+    subscriptionLoading: visibleSubscriptionLoading,
     createCheckout,
     openPortal,
     cancelSubscription,
@@ -565,7 +600,7 @@ export function PaymentProvider<TPlan extends Plan = Plan, TSub extends Subscrip
     isOnPlan,
     canUpgrade,
   }), [
-    plans, plansLoading, subscription, subscriptionLoading, createCheckout, openPortal,
+    plans, plansLoading, visibleSubscription, visibleSubscriptionLoading, createCheckout, openPortal,
     cancelSubscription, upgradeSubscription, refreshSubscription, refreshPlans, clearSubscription,
     getCheckoutStatus, formatCurrency, formatMinorUnits, locale, freePlanId, access, isOnTrial,
     hasFeature, hasEntitlement, isWithinLimit, isOnPlan, canUpgrade,

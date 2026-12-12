@@ -271,7 +271,7 @@ export class PaymentClient {
 
   /** Resolve a relative path against the current origin. Absolute URLs pass through. */
   private resolveUrl(url?: string): string | undefined {
-    if (!url) return undefined;
+    if (!url || typeof url !== 'string') return undefined;
     if (/^https?:\/\//i.test(url)) return url;
     if (!isBrowser()) return undefined; // the backend falls back to its configured URLs
     const path = url.startsWith('/') ? url : `/${url}`;
@@ -297,7 +297,7 @@ export class PaymentClient {
   }
 
   async createPortalSession(returnUrl?: string): Promise<{ url: string }> {
-    const resolved = this.resolveUrl(returnUrl || this.config.portalUrl);
+    const resolved = this.resolveUrl((typeof returnUrl === 'string' && returnUrl) || this.config.portalUrl);
     return this.request<{ url: string }>(this.endpoints.portal, {
       method: 'POST',
       body: JSON.stringify(resolved ? { return_url: resolved } : {}),
